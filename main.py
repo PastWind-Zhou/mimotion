@@ -234,8 +234,12 @@ class MiMotionRunner:
 
         ok, msg = zeppHelper.post_fake_brand_data(step, app_token, self.user_id, device_id=bound_device_id)
 
-        # 提交后回读校验：接口返回success不代表数据真的落库
-        verify_enabled = str(config.get('VERIFY_STEP', 'True')).lower() != 'false'
+        # 提交后回读校验：接口返回success不代表数据真的落库。
+        # 默认关闭：已实测 sport/run/history.json(500)、sport/step/history(404)、
+        # getStepHistory/getSteps(404)、getUserInfo(无步数字段) 均无法读回当日步数，
+        # 开启只会每次留下"回读接口异常"噪音。日后找到可用接口，配置
+        # VERIFY_STEP="True" 与 VERIFY_STEP_URL 即可启用，代码路径完整保留。
+        verify_enabled = str(config.get('VERIFY_STEP', 'False')).lower() == 'true'
         if ok and verify_enabled:
             v_ok, actual, v_msg = zeppHelper.query_today_step(
                 app_token, self.user_id, config.get('VERIFY_STEP_URL')

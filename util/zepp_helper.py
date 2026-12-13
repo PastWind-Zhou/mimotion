@@ -240,33 +240,136 @@ def renew_login_token(login_token) -> (str | None, str | None):
     return login_token, None
 
 
+# 上游写死的兜底设备ID，不属于任何真实账号，仅用于接口能返回 success
+FALLBACK_DEVICE_ID = "DA932FFFFE8816E7"
+
+
+# 规范化设备标识：兼容 "C1:04:18:0c:03:30" / "c1-04-18-0c-03-30" / 已是纯hex 等写法
+def normalize_device_id(raw) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text == '':
+        return None
+    cleaned = re.sub(r'[^0-9A-Za-z]', '', text).upper()
+    # 蓝牙MAC为12位hex，Zepp deviceId常见为16位hex；其余长度一律视为无效，避免写入脏数据
+    if len(cleaned) not in (12, 16):
+        return None
+    if re.fullmatch(r'[0-9A-F]+', cleaned) is None:
+        return None
+    return cleaned
+
+
 # 查询用户在华米云端绑定的手环/手表设备ID
-def get_user_device_id(app_token, userid) -> str | None:
+# 返回 (device_id, log_lines)。查不到时 device_id 为 None，log_lines 明确说明原因，不再静默
+def get_user_device_id(app_token, userid) -> (str | None, list):
+    logs = []
+    if not userid:
+        logs.append("未获取到userid，无法查询绑定设备")
+        return None, logs
     url = f"https://api-mifit-cn.huami.com/v1/device/binds.json?userid={userid}"
     headers = {
         "apptoken": app_token,
         "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)"
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=5).json()
-        items = resp.get("items", [])
-        if items:
-            # 1. 优先匹配 deviceType == 0 (手环/手表)
-            for item in items:
-                if item.get("deviceType") == 0:
-                    dev_id = item.get("deviceId") or item.get("mac")
-                    if dev_id:
-                        return str(dev_id).replace(":", "").upper()
-            # 2. 备选：按名称匹配
-            for item in items:
-                name = str(item.get("productName", "")).lower()
-                if any(k in name for k in ["band", "watch", "手环", "手表"]):
-                    dev_id = item.get("deviceId") or item.get("mac")
-                    if dev_id:
-                        return str(dev_id).replace(":", "").upper()
+        resp = requests.get(url, headers=headers, timeout=5)
+        if resp.status_code != 200:
+            logs.append(f"查询设备列表HTTP异常：{resp.status_code}")
+            return None, logs
+        data = resp.json()
+        items = data.get("items", [])
+        logs.append(f"绑定设备列表返回 {len(items)} 个设备")
+        if not items:
+            logs.append("云端未返回任何绑定设备")
+            return None, logs
+
+        # 逐个打印，便于确认已停用设备是否仍在列表中
+        for item in items:
+            logs.append(
+                "  设备: type=%s status=%s id=%s mac=%s name=%s" % (
+                    item.get("deviceType"),
+                    item.get("status", item.get("deviceStatus", "未知")),
+                    item.get("deviceId"),
+                    item.get("mac"),
+                    item.get("productName"),
+                )
+            )
+
+        # 1. 优先匹配 deviceType == 0 (手环/手表)，不过滤状态：已停用设备同样可以写入数据
+        for item in items:
+            if item.get("deviceType") == 0:
+                dev_id = normalize_device_id(item.get("deviceId") or item.get("mac"))
+                if dev_id:
+                    logs.append(f"匹配到deviceType=0设备，状态={item.get('status', '未知')}")
+                    return dev_id, logs
+        # 2. 备选：按名称匹配
+        for item in items:
+            name = str(item.get("productName", "")).lower()
+            if any(k in name for k in ["band", "watch", "手环", "手表"]):
+                dev_id = normalize_device_id(item.get("deviceId") or item.get("mac"))
+                if dev_id:
+                    logs.append(f"按名称匹配到设备：{item.get('productName')}")
+                    return dev_id, logs
+        # 3. 兜底：只要有合法标识就拿来用
+        for item in items:
+            dev_id = normalize_device_id(item.get("deviceId") or item.get("mac"))
+            if dev_id:
+                logs.append("未匹配到手环/手表，退而使用列表中的第一个合法设备")
+                return dev_id, logs
+        logs.append("设备列表中没有可用的deviceId/mac")
     except Exception as e:
-        print(f"查询设备列表异常: {e}")
-    return None
+        logs.append(f"查询设备列表异常: {e}")
+    return None, logs
+
+
+# 回读当日步数，用于校验提交是否真的落库
+# 返回 (ok, step, message)。接口不可用或解析失败时 ok=False 并说明原因，绝不当作校验通过
+def query_today_step(app_token, userid, verify_url=None) -> (bool, int | None, str):
+    if not userid:
+        return False, None, "缺少userid，无法回读"
+    url = verify_url or "https://api-mifit-cn.huami.com/v1/sport/run/history.json"
+    t = get_time()
+    today_start = int(get_beijing_time().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    params = {
+        "userid": userid,
+        "from": str(today_start),
+        "to": str(today_start + 86400),
+        "t": t,
+        "r": str(uuid.uuid4()),
+    }
+    headers = {
+        "apptoken": app_token,
+        "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)"
+    }
+    try:
+        resp = requests.get(url, params=params, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            return False, None, f"回读接口HTTP异常：{resp.status_code}"
+        data = resp.json()
+        # huami返回结构不统一，这里做宽松解析：优先 data.items 里的 stp.ttl / steps
+        candidates = []
+        items = data.get("data", {})
+        if isinstance(items, dict):
+            candidates.append(items)
+            candidates.extend(items.get("items", []) or [])
+        elif isinstance(items, list):
+            candidates.extend(items)
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("steps", "step", "ttl"):
+                val = entry.get(key)
+                if isinstance(val, (int, float)) and val > 0:
+                    return True, int(val), "回读成功"
+            stp = entry.get("stp")
+            if isinstance(stp, dict):
+                val = stp.get("ttl")
+                if isinstance(val, (int, float)) and val > 0:
+                    return True, int(val), "回读成功"
+        return False, None, "回读接口未返回可解析的步数字段"
+    except Exception as e:
+        return False, None, f"回读接口异常：{e}"
 
 
 def post_fake_brand_data(step, app_token, userid, device_id=None):
@@ -288,9 +391,13 @@ def post_fake_brand_data(step, app_token, userid, device_id=None):
         "Content-Type": "application/x-www-form-urlencoded"
     }
 
-    target_dev_id = device_id if device_id else "DA932FFFFE8816E7"
     if device_id:
-        data_json = str(data_json).replace("DA932FFFFE8816E7", target_dev_id)
+        target_dev_id = device_id
+        data_json = str(data_json).replace(FALLBACK_DEVICE_ID, target_dev_id)
+    else:
+        # 不再静默使用假设备ID：明确告知调用方数据将被写到不属于自己的设备上
+        target_dev_id = FALLBACK_DEVICE_ID
+        print(f"警告：未指定真实设备ID，将使用兜底ID {FALLBACK_DEVICE_ID}，步数大概率不会同步到账户")
 
     data = f'userid={userid}&last_sync_data_time=1597306380&device_type=0&last_deviceid={target_dev_id}&data_json={data_json}'
 

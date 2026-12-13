@@ -36,7 +36,16 @@ def get_min_max_by_time(hour=None, minute=None):
     time_rate = min((hour * 60 + minute) / (22 * 60), 1)
     min_step = get_int_value_default(config, 'MIN_STEP', 18000)
     max_step = get_int_value_default(config, 'MAX_STEP', 25000)
-    return int(time_rate * min_step), int(time_rate * max_step)
+    low, high = int(time_rate * min_step), int(time_rate * max_step)
+    # GitHub Actions的schedule经常延迟数小时，凌晨执行时time_rate极小，会算出几百步。
+    # MIN_STEP_FLOOR 用于兜底，保证任何时刻执行都有可感知的步数。设为0可关闭。
+    floor = get_int_value_default(config, 'MIN_STEP_FLOOR', 8000)
+    if floor > 0:
+        if low < floor:
+            low = floor
+        if high < low:
+            high = low
+    return low, high
 
 
 # 虚拟ip地址
@@ -190,17 +199,58 @@ class MiMotionRunner:
 
         step = str(random.randint(min_step, max_step))
         self.log_str += f"已设置为随机步数范围({min_step}~{max_step}) 随机值:{step}\n"
-        
+
         user_token_info = user_tokens.get(self.user, {})
         bound_device_id = user_token_info.get("bound_device_id")
-        if not bound_device_id and self.user_id:
-            bound_device_id = zeppHelper.get_user_device_id(app_token, self.user_id)
-            if bound_device_id:
+
+        # 设备ID优先级：CONFIG显式指定 > 云端查询（含已停用设备）> 缓存
+        config_device_id = zeppHelper.normalize_device_id(
+            config.get('DEVICE_ID') or config.get('DEVICE_MAC')
+        )
+        if config_device_id:
+            bound_device_id = config_device_id
+            self.log_str += f"使用CONFIG指定的设备ID: {bound_device_id}\n"
+            user_token_info["bound_device_id"] = bound_device_id
+            user_tokens[self.user] = user_token_info
+        elif not bound_device_id:
+            queried, device_logs = zeppHelper.get_user_device_id(app_token, self.user_id)
+            for line in device_logs:
+                self.log_str += line + "\n"
+            if queried:
+                bound_device_id = queried
                 user_token_info["bound_device_id"] = bound_device_id
                 user_tokens[self.user] = user_token_info
                 self.log_str += f"查找到已绑定设备ID: {bound_device_id}\n"
+            else:
+                self.log_str += "未查到任何可用设备ID\n"
+        else:
+            self.log_str += f"使用缓存的设备ID: {bound_device_id}\n"
+
+        if not bound_device_id:
+            self.log_str += (
+                "【严重】无有效设备ID，本次提交将写入兜底设备，步数不会同步到账户。"
+                "请在CONFIG中配置DEVICE_MAC或DEVICE_ID\n"
+            )
 
         ok, msg = zeppHelper.post_fake_brand_data(step, app_token, self.user_id, device_id=bound_device_id)
+
+        # 提交后回读校验：接口返回success不代表数据真的落库
+        verify_enabled = str(config.get('VERIFY_STEP', 'True')).lower() != 'false'
+        if ok and verify_enabled:
+            v_ok, actual, v_msg = zeppHelper.query_today_step(
+                app_token, self.user_id, config.get('VERIFY_STEP_URL')
+            )
+            if v_ok:
+                if actual is not None and abs(actual - int(step)) <= max(50, int(step) * 0.05):
+                    self.log_str += f"回读校验通过：账户当前步数 {actual}\n"
+                else:
+                    ok = False
+                    self.log_str += f"回读校验失败：提交 {step}，账户实际 {actual}\n"
+                    msg = f"{msg}（回读不一致：实际{actual}）"
+            else:
+                # 回读不可用时明确说明，不冒充校验通过
+                self.log_str += f"回读校验未能执行：{v_msg}\n"
+
         return f"修改步数（{step}）[" + msg + "]", ok
 
 
